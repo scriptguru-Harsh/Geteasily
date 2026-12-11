@@ -22,16 +22,16 @@ export function LoginView() {
     setPassword('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (mode === 'customer-signup') {
-      const res = signupCustomer(fullName, email, password);
+      const res = await signupCustomer(fullName, email, password);
       if (!res.ok) setError(res.error || 'Could not create account.');
       return;
     }
 
     const role = mode === 'shop-admin' ? 'admin' : 'customer';
-    const res = login(role, email, password);
+    const res = await login(role, email, password);
     if (!res.ok) {
       setError(res.error || 'Unable to sign in.');
     }

@@ -1,10 +1,10 @@
-import {
+import type {
   Order,
   Product,
   ProductionTask,
   RawMaterial,
   Shop,
-} from '../types/marketplace';
+} from '../types/marketplace.ts';
 
 export const IMAGES = {
   marketplaceHero: '/src/assets/images/marketplace_hero_diverse_1796882122317.jpg',

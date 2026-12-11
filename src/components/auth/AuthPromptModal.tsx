@@ -31,12 +31,12 @@ export function AuthPromptModal({
     setError(null);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     if (mode === 'signup') {
-      const res = signupCustomer(fullName, email, password, {
+      const res = await signupCustomer(fullName, email, password, {
         stayOnCurrentPage: true,
       });
       if (!res.ok) {
@@ -44,7 +44,7 @@ export function AuthPromptModal({
         return;
       }
     } else {
-      const res = login('customer', email, password, {
+      const res = await login('customer', email, password, {
         stayOnCurrentPage: true,
       });
       if (!res.ok) {

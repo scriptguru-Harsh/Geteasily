@@ -4,16 +4,11 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
-import {
-  INITIAL_ORDERS,
-  INITIAL_PRODUCTION_TASKS,
-  INITIAL_PRODUCTS,
-  INITIAL_RAW_MATERIALS,
-  INITIAL_SHOPS,
-} from '../data/seedData';
-import {
+import { INITIAL_PRODUCTS, INITIAL_SHOPS } from '../data/seedData';
+import type {
   AuthUser,
   CartItem,
   MarketplaceCategory,
@@ -29,32 +24,15 @@ import {
   UserRole,
   VisualMotif,
 } from '../types/marketplace';
+import {
+  calculateProducibleCapacity,
+  type ProducibleCapacity,
+} from '../utils/capacity';
 
-const STORAGE_KEYS = {
-  shops: 'geteasily_v1_shops',
-  products: 'geteasily_v1_products',
-  rawMaterials: 'geteasily_v1_raw_materials',
-  orders: 'geteasily_v1_orders',
-  productionTasks: 'geteasily_v1_production_tasks',
-} as const;
+export { calculateProducibleCapacity };
+export type { ProducibleCapacity };
 
-function readStorage<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeStorage<T>(key: string, value: T) {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
+const POLL_INTERVAL_MS = 4000;
 
 export interface CheckoutDraft {
   customerPhone: string;
@@ -97,85 +75,16 @@ interface AuthResult {
   error?: string;
 }
 
-interface StoredCustomerAccount {
-  password: string;
-  user: AuthUser;
+interface MarketplaceSnapshot {
+  revision: string;
+  shops: Shop[];
+  products: Product[];
+  rawMaterials: RawMaterial[];
+  orders: Order[];
+  productionTasks: ProductionTask[];
 }
-
-const INITIAL_CUSTOMERS: StoredCustomerAccount[] = [
-  {
-    password: 'demo123',
-    user: {
-      id: 'user-cust-1',
-      name: 'Clara Vance',
-      email: 'customer@geteasily.demo',
-      role: 'customer',
-    },
-  },
-];
-
-const DEMO_ADMINS: { password: string; shopName: string; user: AuthUser }[] = [
-  {
-    password: 'demo123',
-    shopName: 'The Daily Crumb Bakery',
-    user: {
-      id: 'user-admin-dc',
-      name: 'Hannah Reid',
-      email: 'admin@dailycrumb.demo',
-      role: 'admin',
-      shopId: 'daily-crumb',
-    },
-  },
-  {
-    password: 'demo123',
-    shopName: 'Bean Theory Coffee',
-    user: {
-      id: 'user-admin-bt',
-      name: 'Liam Patel',
-      email: 'admin@beantheory.demo',
-      role: 'admin',
-      shopId: 'bean-theory',
-    },
-  },
-];
 
 export const PRIMARY_SELLER_SHOP_ID = 'daily-crumb';
-
-export interface ProducibleCapacity {
-  hasRecipe: boolean;
-  maxUnits: number;
-  limitingMaterial: RawMaterial | null;
-}
-
-export function calculateProducibleCapacity(
-  product: Pick<Product, 'recipe'>,
-  rawMaterials: RawMaterial[]
-): ProducibleCapacity {
-  const recipe = product.recipe;
-  if (!recipe || recipe.length === 0) {
-    return { hasRecipe: false, maxUnits: Infinity, limitingMaterial: null };
-  }
-
-  let minUnits = Infinity;
-  let limitingMaterial: RawMaterial | null = null;
-
-  for (const ing of recipe) {
-    if (ing.quantityPerUnit <= 0) continue;
-    const mat = rawMaterials.find((m) => m.id === ing.materialId);
-    const available = mat ? mat.quantity : 0;
-    const possible = Math.floor((available + 1e-9) / ing.quantityPerUnit);
-    if (possible < minUnits) {
-      minUnits = possible;
-      limitingMaterial = mat || null;
-    }
-  }
-
-  return {
-    hasRecipe: true,
-    maxUnits: minUnits === Infinity ? 0 : minUnits,
-    limitingMaterial,
-  };
-}
 
 function isAdminPath(path: string) {
   return path === '/admin' || path.startsWith('/admin/');
@@ -238,13 +147,13 @@ interface MarketplaceContextValue {
     email: string,
     password: string,
     options?: { stayOnCurrentPage?: boolean }
-  ) => AuthResult;
+  ) => Promise<AuthResult>;
   signupCustomer: (
     name: string,
     email: string,
     password: string,
     options?: { stayOnCurrentPage?: boolean }
-  ) => AuthResult;
+  ) => Promise<AuthResult>;
   logout: () => void;
   postLoginRedirect: string | null;
   requestLoginForCheckout: (draft?: CheckoutDraft) => void;
@@ -267,6 +176,7 @@ interface MarketplaceContextValue {
   rawMaterials: RawMaterial[];
   orders: Order[];
   productionTasks: ProductionTask[];
+  refreshState: () => Promise<void>;
 
   // Cart & Direct Checkout
   cart: CartItem[];
@@ -285,7 +195,7 @@ interface MarketplaceContextValue {
   placeCartOrder: (
     details: NewOrderCheckoutDetails,
     overrideItems?: CartItem[]
-  ) => Order[];
+  ) => Promise<Order[]>;
 
   // Toast feedback
   toastMessage: string | null;
@@ -293,16 +203,22 @@ interface MarketplaceContextValue {
 
   // Seller Admin Actions
   primaryShopId: string;
-  updateOrderStatus: (orderId: string, status: OrderStatus) => void;
-  adjustProductStock: (productId: string, delta: number) => void;
-  toggleProductAvailability: (productId: string) => void;
-  addBakeryProduct: (payload: NewProductPayload) => void;
-  updateProduct: (productId: string, patch: Partial<Product>) => void;
-  deleteProduct: (productId: string) => void;
-  updateProductRecipe: (productId: string, recipe: RecipeIngredient[]) => void;
-  adjustRawMaterial: (materialId: string, delta: number) => void;
-  updateProductionTaskStatus: (taskId: string, status: ProductionStatus) => void;
-  updateShopSettings: (shopId: string, patch: Partial<Shop>) => void;
+  updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void>;
+  adjustProductStock: (productId: string, delta: number) => Promise<void>;
+  toggleProductAvailability: (productId: string) => Promise<void>;
+  addBakeryProduct: (payload: NewProductPayload) => Promise<void>;
+  updateProduct: (productId: string, patch: Partial<Product>) => Promise<void>;
+  deleteProduct: (productId: string) => Promise<void>;
+  updateProductRecipe: (
+    productId: string,
+    recipe: RecipeIngredient[]
+  ) => Promise<void>;
+  adjustRawMaterial: (materialId: string, delta: number) => Promise<void>;
+  updateProductionTaskStatus: (
+    taskId: string,
+    status: ProductionStatus
+  ) => Promise<void>;
+  updateShopSettings: (shopId: string, patch: Partial<Shop>) => Promise<void>;
 }
 
 const MarketplaceContext = createContext<MarketplaceContextValue | undefined>(
@@ -315,8 +231,14 @@ export function MarketplaceProvider({
   children: React.ReactNode;
 }) {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const [registeredCustomers, setRegisteredCustomers] =
-    useState<StoredCustomerAccount[]>(INITIAL_CUSTOMERS);
+  // Bearer token is stored strictly in memory (never in localStorage or sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
+
+  const lastRevisionRef = useRef<string | null>(null);
+  const fetchInFlightRef = useRef(false);
+
   const [currentPath, setCurrentPath] = useState<string>(() => {
     const initial = window.location.pathname;
     return enforceRouteGuard(initial, null);
@@ -326,64 +248,11 @@ export function MarketplaceProvider({
   const [selectedCategory, setSelectedCategory] =
     useState<MarketplaceCategory>('All');
 
-  const [shops, setShops] = useState<Shop[]>(() =>
-    readStorage(STORAGE_KEYS.shops, INITIAL_SHOPS)
-  );
-  const [products, setProducts] = useState<Product[]>(() =>
-    readStorage(STORAGE_KEYS.products, INITIAL_PRODUCTS)
-  );
-  const [rawMaterials, setRawMaterials] = useState<RawMaterial[]>(() =>
-    readStorage(STORAGE_KEYS.rawMaterials, INITIAL_RAW_MATERIALS)
-  );
-  const [orders, setOrders] = useState<Order[]>(() =>
-    readStorage(STORAGE_KEYS.orders, INITIAL_ORDERS)
-  );
-  const [productionTasks, setProductionTasks] = useState<ProductionTask[]>(() =>
-    readStorage(STORAGE_KEYS.productionTasks, INITIAL_PRODUCTION_TASKS)
-  );
-
-  useEffect(() => {
-    writeStorage(STORAGE_KEYS.shops, shops);
-  }, [shops]);
-
-  useEffect(() => {
-    writeStorage(STORAGE_KEYS.products, products);
-  }, [products]);
-
-  useEffect(() => {
-    writeStorage(STORAGE_KEYS.rawMaterials, rawMaterials);
-  }, [rawMaterials]);
-
-  useEffect(() => {
-    writeStorage(STORAGE_KEYS.orders, orders);
-  }, [orders]);
-
-  useEffect(() => {
-    writeStorage(STORAGE_KEYS.productionTasks, productionTasks);
-  }, [productionTasks]);
-
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (!e.newValue) return;
-      try {
-        if (e.key === STORAGE_KEYS.shops) {
-          setShops(JSON.parse(e.newValue) as Shop[]);
-        } else if (e.key === STORAGE_KEYS.products) {
-          setProducts(JSON.parse(e.newValue) as Product[]);
-        } else if (e.key === STORAGE_KEYS.rawMaterials) {
-          setRawMaterials(JSON.parse(e.newValue) as RawMaterial[]);
-        } else if (e.key === STORAGE_KEYS.orders) {
-          setOrders(JSON.parse(e.newValue) as Order[]);
-        } else if (e.key === STORAGE_KEYS.productionTasks) {
-          setProductionTasks(JSON.parse(e.newValue) as ProductionTask[]);
-        }
-      } catch {
-        // Ignore malformed external storage payloads
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  const [shops, setShops] = useState<Shop[]>(INITIAL_SHOPS);
+  const [products, setProducts] = useState<Product[]>(INITIAL_PRODUCTS);
+  const [rawMaterials, setRawMaterials] = useState<RawMaterial[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [productionTasks, setProductionTasks] = useState<ProductionTask[]>([]);
 
   const [cart, setCart] = useState<CartItem[]>([
     {
@@ -415,21 +284,110 @@ export function MarketplaceProvider({
     }, 3200);
   }, []);
 
+  const authHeaders = useCallback(
+    (tokenOverride?: string | null): Record<string, string> => {
+      const token =
+        tokenOverride !== undefined ? tokenOverride : authTokenRef.current;
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    },
+    []
+  );
+
+  const fetchFullState = useCallback(
+    async (tokenOverride?: string | null) => {
+      if (fetchInFlightRef.current && tokenOverride === undefined) return;
+      fetchInFlightRef.current = true;
+      try {
+        const res = await fetch('/api/marketplace/state', {
+          method: 'GET',
+          headers: authHeaders(tokenOverride),
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as MarketplaceSnapshot;
+        lastRevisionRef.current = data.revision;
+        setShops(data.shops);
+        setProducts(data.products);
+        setRawMaterials(data.rawMaterials);
+        setOrders(data.orders);
+        setProductionTasks(data.productionTasks);
+      } catch {
+        // Keep current visible UI snapshot if a transient network glitch occurs
+      } finally {
+        fetchInFlightRef.current = false;
+      }
+    },
+    [authHeaders]
+  );
+
+  // Hydrate whenever authentication context changes (initial load, login, logout)
+  useEffect(() => {
+    void fetchFullState(authToken);
+  }, [authToken, fetchFullState]);
+
+  // Lightweight revision polling so MCP-driven changes sync into Products, Inventory, Orders & storefront
+  useEffect(() => {
+    let active = true;
+
+    const checkForUpdates = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      try {
+        const res = await fetch('/api/marketplace/revision', {
+          method: 'GET',
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { revision?: string };
+        if (
+          active &&
+          data.revision &&
+          data.revision !== lastRevisionRef.current
+        ) {
+          await fetchFullState();
+        }
+      } catch {
+        // Silently retry on next polling interval
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void checkForUpdates();
+    }, POLL_INTERVAL_MS);
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForUpdates();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [fetchFullState]);
+
   const navigate = useCallback(
-    (path: string) => {
+    (path: string, userOverride?: AuthUser | null) => {
+      const effectiveUser =
+        userOverride !== undefined ? userOverride : currentUser;
       if (path !== '/login' && path !== '/checkout') {
         setPostLoginRedirect(null);
       }
 
-      const guarded = enforceRouteGuard(path, currentUser);
-      if (!currentUser && isProtectedCustomerPath(path)) {
+      const guarded = enforceRouteGuard(path, effectiveUser);
+      if (!effectiveUser && isProtectedCustomerPath(path)) {
         showToast('Please log in or sign up to continue.');
-      } else if (!currentUser && isAdminPath(path)) {
+      } else if (!effectiveUser && isAdminPath(path)) {
         showToast('Please sign in with your Shop Admin account.');
-      } else if (currentUser?.role === 'customer' && isAdminPath(path)) {
+      } else if (effectiveUser?.role === 'customer' && isAdminPath(path)) {
         showToast('Seller administration pages require a Shop Admin account.');
       } else if (
-        currentUser?.role === 'admin' &&
+        effectiveUser?.role === 'admin' &&
         (isPublicMarketplacePath(path) || isProtectedCustomerPath(path))
       ) {
         showToast('Shop Admin accounts only access seller workspace pages.');
@@ -480,172 +438,110 @@ export function MarketplaceProvider({
     return () => window.removeEventListener('popstate', onPopState);
   }, [currentUser]);
 
-  const login = (
+  const login = async (
     role: UserRole,
     email: string,
     password: string,
     options?: { stayOnCurrentPage?: boolean }
-  ): AuthResult => {
-    const cleanEmail = email.trim().toLowerCase();
-
-    if (!cleanEmail || !password) {
-      return {
-        ok: false,
-        error: 'Please enter both your email address and password.',
+  ): Promise<AuthResult> => {
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role, email, password }),
+      });
+      const data = (await res.json()) as {
+        user?: AuthUser;
+        token?: string;
+        shopName?: string;
+        error?: string;
       };
-    }
-
-    if (role === 'admin') {
-      const isCustomerEmail =
-        cleanEmail === 'customer@marketlane.demo' ||
-        registeredCustomers.some(
-          (c) => c.user.email.toLowerCase() === cleanEmail
-        );
-
-      if (isCustomerEmail) {
-        return {
-          ok: false,
-          error:
-            'This email belongs to a customer account. Use the customer login form instead.',
-        };
+      if (!res.ok || !data.user || !data.token) {
+        return { ok: false, error: data.error || 'Unable to sign in.' };
       }
 
-      const matchedAdmin = DEMO_ADMINS.find(
-        (a) => a.user.email.toLowerCase() === cleanEmail
-      );
-
-      if (!matchedAdmin) {
-        return {
-          ok: false,
-          error: `No shop owner account found for "${email.trim()}".`,
-        };
-      }
-
-      if (password !== matchedAdmin.password) {
-        return {
-          ok: false,
-          error: 'Incorrect password. Please check your credentials and try again.',
-        };
-      }
-
+      authTokenRef.current = data.token;
+      setAuthToken(data.token);
+      setCurrentUser(data.user);
       setPostLoginRedirect(null);
-      setCurrentUser(matchedAdmin.user);
-      window.history.pushState({}, '', '/admin');
-      setCurrentPath('/admin');
-      showToast(`Signed in as ${matchedAdmin.user.name} (${matchedAdmin.shopName})`);
+
+      await fetchFullState(data.token);
+
+      if (data.user.role === 'admin') {
+        window.history.pushState({}, '', '/admin');
+        setCurrentPath('/admin');
+        showToast(
+          `Signed in as ${data.user.name}${data.shopName ? ` (${data.shopName})` : ''}`
+        );
+      } else {
+        if (!options?.stayOnCurrentPage) {
+          const destination = postLoginRedirect || '/marketplace';
+          window.history.pushState({}, '', destination);
+          setCurrentPath(destination);
+        }
+        showToast(`Signed in as ${data.user.name}`);
+      }
+
       return { ok: true };
-    }
-
-    // Customer login
-    if (DEMO_ADMINS.some((a) => a.user.email.toLowerCase() === cleanEmail)) {
+    } catch {
       return {
         ok: false,
-        error:
-          'This email belongs to a shop owner account. Click "Sign in as Shop Owner" below.',
+        error: 'Unable to reach the server. Please try again.',
       };
     }
-
-    const matchedAccount =
-      cleanEmail === 'customer@marketlane.demo'
-        ? registeredCustomers[0]
-        : registeredCustomers.find(
-            (c) => c.user.email.toLowerCase() === cleanEmail
-          );
-
-    if (!matchedAccount) {
-      return {
-        ok: false,
-        error: `No account found for "${email.trim()}". Please check your email or sign up for a new account.`,
-      };
-    }
-
-    if (password !== matchedAccount.password) {
-      return {
-        ok: false,
-        error: 'Incorrect password. Please check your credentials and try again.',
-      };
-    }
-
-    setPostLoginRedirect(null);
-    setCurrentUser(matchedAccount.user);
-    if (!options?.stayOnCurrentPage) {
-      const destination = postLoginRedirect || '/marketplace';
-      window.history.pushState({}, '', destination);
-      setCurrentPath(destination);
-    }
-    showToast(`Signed in as ${matchedAccount.user.name}`);
-    return { ok: true };
   };
 
-  const signupCustomer = (
+  const signupCustomer = async (
     name: string,
     email: string,
     password: string,
     options?: { stayOnCurrentPage?: boolean }
-  ): AuthResult => {
-    const cleanName = name.trim();
-    const cleanEmail = email.trim().toLowerCase();
+  ): Promise<AuthResult> => {
+    try {
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, password }),
+      });
+      const data = (await res.json()) as {
+        user?: AuthUser;
+        token?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.user || !data.token) {
+        return { ok: false, error: data.error || 'Could not create account.' };
+      }
 
-    if (!cleanName || !cleanEmail || !password) {
+      authTokenRef.current = data.token;
+      setAuthToken(data.token);
+      setCurrentUser(data.user);
+      setPostLoginRedirect(null);
+
+      await fetchFullState(data.token);
+
+      if (!options?.stayOnCurrentPage) {
+        const destination = postLoginRedirect || '/marketplace';
+        window.history.pushState({}, '', destination);
+        setCurrentPath(destination);
+      }
+      showToast(`Welcome to Geteasily, ${data.user.name}`);
+      return { ok: true };
+    } catch {
       return {
         ok: false,
-        error: 'Please fill in your full name, email address, and password.',
+        error: 'Unable to reach the server. Please try again.',
       };
     }
-
-    if (!cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-      return {
-        ok: false,
-        error: 'Please enter a valid email address.',
-      };
-    }
-
-    if (password.length < 4) {
-      return {
-        ok: false,
-        error: 'Password must be at least 4 characters long.',
-      };
-    }
-
-    if (DEMO_ADMINS.some((a) => a.user.email.toLowerCase() === cleanEmail)) {
-      return {
-        ok: false,
-        error: 'That email is reserved for a shop owner account.',
-      };
-    }
-
-    const exists = registeredCustomers.some(
-      (c) => c.user.email.toLowerCase() === cleanEmail
-    );
-    if (exists) {
-      return {
-        ok: false,
-        error: 'An account with this email already exists. Please sign in instead.',
-      };
-    }
-
-    const newUser: AuthUser = {
-      id: `user-cust-${Date.now()}`,
-      name: cleanName,
-      email: email.trim(),
-      role: 'customer',
-    };
-
-    setPostLoginRedirect(null);
-    setRegisteredCustomers((prev) => [...prev, { password, user: newUser }]);
-    setCurrentUser(newUser);
-    if (!options?.stayOnCurrentPage) {
-      const destination = postLoginRedirect || '/marketplace';
-      window.history.pushState({}, '', destination);
-      setCurrentPath(destination);
-    }
-    showToast(`Welcome to Geteasily, ${newUser.name}`);
-    return { ok: true };
   };
 
   const logout = () => {
+    authTokenRef.current = null;
+    setAuthToken(null);
     setPostLoginRedirect(null);
     setCurrentUser(null);
+    setRawMaterials([]);
+    setOrders([]);
+    setProductionTasks([]);
     window.history.pushState({}, '', '/marketplace');
     setCurrentPath('/marketplace');
     showToast('Signed out of Geteasily');
@@ -730,200 +626,123 @@ export function MarketplaceProvider({
       quantity,
       customNote: customNote?.trim() || undefined,
     });
-    navigate('/checkout');
+    window.history.pushState({}, '', '/checkout');
+    setCurrentPath('/checkout');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const clearDirectCheckout = () => {
     setDirectCheckoutItem(null);
   };
 
-  const placeCartOrder = (
+  const apiMutate = useCallback(
+    async <T,>(
+      url: string,
+      method: 'POST' | 'PATCH' | 'DELETE',
+      body?: unknown
+    ): Promise<{ ok: true; data: T } | { ok: false; error: string }> => {
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: {
+            ...authHeaders(),
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        const payload = (await res.json()) as T & { error?: string };
+        if (!res.ok) {
+          return { ok: false, error: payload.error || 'Request failed.' };
+        }
+        return { ok: true, data: payload };
+      } catch {
+        return { ok: false, error: 'Unable to reach the server.' };
+      }
+    },
+    [authHeaders]
+  );
+
+  const placeCartOrder = async (
     details: NewOrderCheckoutDetails,
     overrideItems?: CartItem[]
-  ): Order[] => {
+  ): Promise<Order[]> => {
     const isDirect = Boolean(overrideItems && overrideItems.length > 0);
     const itemsToCheckout = isDirect ? overrideItems! : cart;
     if (itemsToCheckout.length === 0) return [];
 
-    const byShop = new Map<string, CartItem[]>();
-    itemsToCheckout.forEach((item) => {
-      const list = byShop.get(item.shopId) || [];
-      list.push(item);
-      byShop.set(item.shopId, list);
-    });
+    const result = await apiMutate<{ orders: Order[] }>(
+      '/api/marketplace/orders',
+      'POST',
+      {
+        details,
+        items: itemsToCheckout.map((i) => ({
+          productId: i.productId,
+          quantity: i.quantity,
+          customNote: i.customNote,
+        })),
+      }
+    );
 
-    const createdOrders: Order[] = [];
-    const newTasks: ProductionTask[] = [];
-    const stockDeductions = new Map<string, number>();
-
-    let nextOrderSeq = 1049 + orders.length;
-
-    byShop.forEach((items, shopId) => {
-      const shop = shops.find((s) => s.id === shopId);
-      if (!shop) return;
-
-      const orderItems = items.map((ci) => {
-        const prod = products.find((p) => p.id === ci.productId)!;
-        if (prod.productType === 'Ready-Made') {
-          stockDeductions.set(
-            prod.id,
-            (stockDeductions.get(prod.id) || 0) + ci.quantity
-          );
-        } else {
-          const codePrefix = shopId === 'daily-crumb' ? 'BAKE' : 'PREP';
-          newTasks.push({
-            id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            taskCode: `${codePrefix}-${206 + productionTasks.length + newTasks.length}`,
-            shopId,
-            productId: prod.id,
-            productName: prod.name,
-            productType: 'Made-to-Order',
-            quantity: ci.quantity,
-            orderNumber: `ML-${nextOrderSeq}`,
-            scheduledWindow: `${details.pickupDate} · ${details.pickupSlot}`,
-            status: 'Queued',
-            bakerNotes: ci.customNote || 'Standard recipe preparation.',
-            recipeBreakdown: prod.recipe || [],
-          });
-        }
-
-        return {
-          productId: prod.id,
-          productName: prod.name,
-          productType: prod.productType,
-          quantity: ci.quantity,
-          unitPrice: prod.price,
-          customNote: ci.customNote,
-        };
-      });
-
-      const totalAmount = orderItems.reduce(
-        (sum, oi) => sum + oi.unitPrice * oi.quantity,
-        0
-      );
-
-      const newOrder: Order = {
-        id: `ord-${Date.now()}-${shopId}`,
-        orderNumber: `ML-${nextOrderSeq}`,
-        shopId,
-        shopName: shop.name,
-        customerName: details.customerName,
-        customerEmail: details.customerEmail,
-        customerPhone: details.customerPhone,
-        items: orderItems,
-        totalAmount,
-        status: 'Pending',
-        pickupDate: details.pickupDate,
-        pickupSlot: details.pickupSlot,
-        createdAt: 'Just now',
-        notes: details.notes,
-      };
-
-      createdOrders.push(newOrder);
-      nextOrderSeq += 1;
-    });
-
-    if (stockDeductions.size > 0) {
-      setProducts((prev) =>
-        prev.map((prod) => {
-          const dec = stockDeductions.get(prod.id);
-          if (!dec || prod.stockCount === undefined) return prod;
-          return {
-            ...prod,
-            stockCount: Math.max(0, prod.stockCount - dec),
-          };
-        })
-      );
+    if (!result.ok) {
+      showToast(result.error);
+      return [];
     }
 
-    if (newTasks.length > 0) {
-      setProductionTasks((prev) => [...newTasks, ...prev]);
-    }
-
-    setOrders((prev) => [...createdOrders, ...prev]);
     if (isDirect) {
       setDirectCheckoutItem(null);
     } else {
       setCart([]);
     }
+    await fetchFullState();
     showToast(
-      `Confirmed ${createdOrders.length} pickup ${
-        createdOrders.length === 1 ? 'order' : 'orders'
+      `Confirmed ${result.data.orders.length} pickup ${
+        result.data.orders.length === 1 ? 'order' : 'orders'
       }`
     );
-
-    return createdOrders;
+    return result.data.orders;
   };
 
-  const updateOrderStatus = (orderId: string, status: OrderStatus) => {
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status } : o))
+  const updateOrderStatus = async (orderId: string, status: OrderStatus) => {
+    const result = await apiMutate(
+      `/api/marketplace/orders/${encodeURIComponent(orderId)}/status`,
+      'PATCH',
+      { status }
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
     showToast(`Order updated to ${status}`);
   };
 
-  const adjustProductStock = (productId: string, delta: number) => {
+  const adjustProductStock = async (productId: string, delta: number) => {
     const target = products.find((p) => p.id === productId);
-    if (!target || target.stockCount === undefined) return;
-
-    if (delta > 0 && target.recipe && target.recipe.length > 0) {
-      const cap = calculateProducibleCapacity(target, rawMaterials);
-      if (delta > cap.maxUnits) {
-        const matName = cap.limitingMaterial?.name || 'raw materials';
-        showToast(
-          `Cannot produce ${delta}× ${target.name} — insufficient ${matName} (max ${cap.maxUnits})`
-        );
-        return;
-      }
-
-      const deductions = new Map<string, number>();
-      target.recipe.forEach((ing) => {
-        deductions.set(
-          ing.materialId,
-          (deductions.get(ing.materialId) || 0) + ing.quantityPerUnit * delta
-        );
-      });
-
-      setRawMaterials((prev) =>
-        prev.map((m) => {
-          const used = deductions.get(m.id);
-          if (!used) return m;
-          return {
-            ...m,
-            quantity: Math.max(0, Number((m.quantity - used).toFixed(2))),
-          };
-        })
-      );
-
-      setProducts((prev) =>
-        prev.map((p) =>
-          p.id === productId && p.stockCount !== undefined
-            ? {
-                ...p,
-                stockCount: p.stockCount + delta,
-                batchBakedAt: 'Today · Fresh Batch',
-              }
-            : p
-        )
-      );
-      showToast(`Produced +${delta} ${target.name} · Raw materials deducted`);
+    const result = await apiMutate<{ deductedRawMaterials: boolean }>(
+      `/api/marketplace/products/${encodeURIComponent(productId)}/stock`,
+      'POST',
+      { delta }
+    );
+    if (!result.ok) {
+      showToast(result.error);
       return;
     }
-
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (p.id !== productId || p.stockCount === undefined) return p;
-        return { ...p, stockCount: Math.max(0, p.stockCount + delta) };
-      })
-    );
+    await fetchFullState();
+    if (delta > 0 && result.data.deductedRawMaterials && target) {
+      showToast(`Produced +${delta} ${target.name} · Raw materials deducted`);
+    }
   };
 
-  const toggleProductAvailability = (productId: string) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId ? { ...p, isAvailable: !p.isAvailable } : p
-      )
+  const toggleProductAvailability = async (productId: string) => {
+    const result = await apiMutate(
+      `/api/marketplace/products/${encodeURIComponent(productId)}/toggle-availability`,
+      'POST'
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
   };
 
   const activeAdminShopId =
@@ -931,226 +750,129 @@ export function MarketplaceProvider({
       ? currentUser.shopId
       : PRIMARY_SELLER_SHOP_ID;
 
-  const addBakeryProduct = (payload: NewProductPayload) => {
+  const addBakeryProduct = async (payload: NewProductPayload) => {
     const activeShop = shops.find((s) => s.id === activeAdminShopId);
-    const defaultMat = rawMaterials.find((m) => m.shopId === activeAdminShopId);
-    const resolvedRecipe =
-      payload.recipe && payload.recipe.length > 0
-        ? payload.recipe
-        : defaultMat
-        ? [
-            {
-              materialId: defaultMat.id,
-              materialName: defaultMat.name,
-              quantityPerUnit: 0.5,
-              unit: defaultMat.unit,
-            },
-          ]
-        : [];
-
-    let initialStock = payload.stockCount ?? 10;
-    if (
-      payload.productType === 'Ready-Made' &&
-      initialStock > 0 &&
-      resolvedRecipe.length > 0
-    ) {
-      const tempProduct = {
-        recipe: resolvedRecipe,
-      } as Product;
-      const cap = calculateProducibleCapacity(tempProduct, rawMaterials);
-      const actualStock = Math.min(initialStock, cap.maxUnits);
-
-      if (actualStock > 0) {
-        const deductions = new Map<string, number>();
-        resolvedRecipe.forEach((ing) => {
-          deductions.set(
-            ing.materialId,
-            (deductions.get(ing.materialId) || 0) +
-              ing.quantityPerUnit * actualStock
-          );
-        });
-        setRawMaterials((prev) =>
-          prev.map((m) => {
-            const used = deductions.get(m.id);
-            if (!used) return m;
-            return {
-              ...m,
-              quantity: Math.max(0, Number((m.quantity - used).toFixed(2))),
-            };
-          })
-        );
-      }
-      initialStock = actualStock;
+    const result = await apiMutate<{ product: Product; stockCappedFrom?: number }>(
+      '/api/marketplace/products',
+      'POST',
+      payload
+    );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
     }
-
-    const newProd: Product = {
-      id: `prod-${activeAdminShopId}-${Date.now()}`,
-      shopId: activeAdminShopId,
-      name: payload.name,
-      category:
-        payload.category ||
-        activeShop?.category ||
-        (payload.productType === 'Made-to-Order' ? 'Desserts' : 'Bakery'),
-      productType: payload.productType,
-      price: payload.price,
-      unitLabel: payload.unitLabel,
-      shortDescription: payload.shortDescription,
-      fullDescription: payload.fullDescription,
-      imageUrl: payload.imageUrl?.trim() || undefined,
-      visualMotif:
-        payload.visualMotif ||
-        (activeAdminShopId === 'bean-theory'
-          ? 'pourover'
-          : payload.productType === 'Ready-Made'
-          ? 'sourdough'
-          : 'cake'),
-      popular: payload.popular ?? true,
-      isAvailable: payload.isAvailable ?? true,
-      recipe: resolvedRecipe,
-      ...(payload.productType === 'Ready-Made'
-        ? {
-            stockCount: initialStock,
-            lowStockThreshold: payload.lowStockThreshold ?? 4,
-            batchBakedAt: payload.batchBakedAt?.trim() || 'Today · Fresh Batch',
-          }
-        : {
-            leadTimeHours: payload.leadTimeHours ?? 24,
-            customizablePrompt:
-              payload.customizablePrompt || 'Custom preparation notes',
-          }),
-    };
-
-    setProducts((prev) => [newProd, ...prev]);
-    if (
-      payload.productType === 'Ready-Made' &&
-      payload.stockCount !== undefined &&
-      initialStock < payload.stockCount
-    ) {
+    await fetchFullState();
+    if (result.data.stockCappedFrom !== undefined) {
       showToast(
-        `Added ${payload.name} with ${initialStock} units (capped by raw materials)`
+        `Added ${result.data.product.name} with ${result.data.product.stockCount ?? 0} units (capped by raw materials)`
       );
     } else {
       showToast(
-        `Added ${payload.name} to ${activeShop?.name || 'your shop'} & synced to storefront`
+        `Added ${result.data.product.name} to ${activeShop?.name || 'your shop'} & synced to storefront`
       );
     }
   };
 
-  const updateProduct = (productId: string, patch: Partial<Product>) => {
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (p.id !== productId) return p;
-        return {
-          ...p,
-          ...patch,
-          imageUrl:
-            patch.imageUrl !== undefined
-              ? patch.imageUrl.trim() || undefined
-              : p.imageUrl,
-        };
-      })
+  const updateProduct = async (productId: string, patch: Partial<Product>) => {
+    const result = await apiMutate(
+      `/api/marketplace/products/${encodeURIComponent(productId)}`,
+      'PATCH',
+      patch
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
     showToast('Product updated & synced to storefront');
   };
 
-  const deleteProduct = (productId: string) => {
-    const target = products.find((p) => p.id === productId);
-    setProducts((prev) => prev.filter((p) => p.id !== productId));
-    setCart((prev) => prev.filter((c) => c.productId !== productId));
-    if (target) {
-      showToast(`Removed ${target.name} from storefront`);
+  const deleteProduct = async (productId: string) => {
+    const result = await apiMutate<{ deletedName: string }>(
+      `/api/marketplace/products/${encodeURIComponent(productId)}`,
+      'DELETE'
+    );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
     }
+    setCart((prev) => prev.filter((c) => c.productId !== productId));
+    await fetchFullState();
+    showToast(`Removed ${result.data.deletedName} from storefront`);
   };
 
-  const updateProductRecipe = (
+  const updateProductRecipe = async (
     productId: string,
     recipe: RecipeIngredient[]
   ) => {
-    setProducts((prev) =>
-      prev.map((p) => (p.id === productId ? { ...p, recipe } : p))
+    const result = await apiMutate(
+      `/api/marketplace/products/${encodeURIComponent(productId)}`,
+      'PATCH',
+      { recipe }
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
     showToast('Recipe ingredients updated');
   };
 
-  const adjustRawMaterial = (materialId: string, delta: number) => {
-    setRawMaterials((prev) =>
-      prev.map((m) =>
-        m.id === materialId
-          ? {
-              ...m,
-              quantity: Math.max(0, Number((m.quantity + delta).toFixed(2))),
-              lastRestocked: delta > 0 ? 'Today' : m.lastRestocked,
-            }
-          : m
-      )
+  const adjustRawMaterial = async (materialId: string, delta: number) => {
+    const result = await apiMutate(
+      `/api/marketplace/raw-materials/${encodeURIComponent(materialId)}/adjust`,
+      'POST',
+      { delta }
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
   };
 
-  const updateProductionTaskStatus = (
+  const updateProductionTaskStatus = async (
     taskId: string,
     status: ProductionStatus
   ) => {
-    const task = productionTasks.find((t) => t.id === taskId);
-    if (!task) return;
-
-    const transitioningToDone =
-      status === 'Completed' && task.status !== 'Completed';
-
-    if (transitioningToDone && task.recipeBreakdown.length > 0) {
-      const deductions = new Map<string, number>();
-      task.recipeBreakdown.forEach((ing) => {
-        deductions.set(
-          ing.materialId,
-          (deductions.get(ing.materialId) || 0) +
-            ing.quantityPerUnit * task.quantity
-        );
-      });
-
-      setRawMaterials((prev) =>
-        prev.map((m) => {
-          const used = deductions.get(m.id);
-          if (!used) return m;
-          return {
-            ...m,
-            quantity: Math.max(0, Number((m.quantity - used).toFixed(2))),
-          };
-        })
-      );
-
-      if (task.productType === 'Ready-Made') {
-        setProducts((prev) =>
-          prev.map((p) =>
-            p.id === task.productId && p.stockCount !== undefined
-              ? {
-                  ...p,
-                  stockCount: p.stockCount + task.quantity,
-                  batchBakedAt: 'Today · Completed Batch',
-                }
-              : p
-          )
-        );
-      }
-    }
-
-    setProductionTasks((prev) =>
-      prev.map((t) => (t.id === taskId ? { ...t, status } : t))
+    const result = await apiMutate<{
+      task: ProductionTask;
+      transitionedToCompleted: boolean;
+    }>(
+      `/api/marketplace/production-tasks/${encodeURIComponent(taskId)}/status`,
+      'PATCH',
+      { status }
     );
-
-    if (transitioningToDone && task.productType === 'Ready-Made') {
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
+    if (
+      result.data.transitionedToCompleted &&
+      result.data.task.productType === 'Ready-Made'
+    ) {
       showToast(
-        `Batch completed · +${task.quantity} counter stock & raw materials deducted`
+        `Batch completed · +${result.data.task.quantity} counter stock & raw materials deducted`
       );
-    } else if (transitioningToDone) {
+    } else if (result.data.transitionedToCompleted) {
       showToast('Task completed · Raw materials deducted');
     } else {
       showToast(`Production task marked ${status}`);
     }
   };
 
-  const updateShopSettings = (shopId: string, patch: Partial<Shop>) => {
-    setShops((prev) =>
-      prev.map((s) => (s.id === shopId ? { ...s, ...patch } : s))
+  const updateShopSettings = async (shopId: string, patch: Partial<Shop>) => {
+    const result = await apiMutate(
+      `/api/marketplace/shops/${encodeURIComponent(shopId)}`,
+      'PATCH',
+      patch
     );
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    await fetchFullState();
     showToast('Shop settings saved');
   };
 
@@ -1164,7 +886,7 @@ export function MarketplaceProvider({
     checkoutDraft,
     setCheckoutDraft,
     currentPath,
-    navigate,
+    navigate: (path: string) => navigate(path),
     searchQuery,
     setSearchQuery,
     selectedCategory,
@@ -1174,6 +896,7 @@ export function MarketplaceProvider({
     rawMaterials,
     orders,
     productionTasks,
+    refreshState: () => fetchFullState(),
     cart,
     cartCount,
     cartSubtotal,

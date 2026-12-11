@@ -159,9 +159,11 @@ export interface Order {
   items: OrderItem[];
   totalAmount: number;
   status: OrderStatus;
+  paymentStatus?: string;
   pickupDate: string;
   pickupSlot: string;
   createdAt: string;
+  createdAtIso?: string;
   notes?: string;
 }
 

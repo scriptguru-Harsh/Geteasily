@@ -356,7 +356,7 @@ export function CheckoutPage() {
     );
   }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
@@ -376,7 +376,7 @@ export function CheckoutPage() {
       return;
     }
 
-    const created = placeCartOrder(
+    const created = await placeCartOrder(
       {
         customerName: customerName.trim(),
         customerEmail: customerEmail.trim(),
@@ -388,17 +388,16 @@ export function CheckoutPage() {
       directCheckoutItem ? [directCheckoutItem] : undefined
     );
 
-    setCheckoutDraft({
-      customerPhone: '',
-      pickupDate: 'Dec 10, 2026',
-      pickupSlot: '10:00 – 11:00',
-      notes: '',
-    });
-
     if (created.length > 0) {
+      setCheckoutDraft({
+        customerPhone: '',
+        pickupDate: 'Dec 10, 2026',
+        pickupSlot: '10:00 – 11:00',
+        notes: '',
+      });
       navigate('/my-orders');
     } else {
-      setConfirmedOrders(created);
+      setFormError('Could not place your order. Please try again.');
     }
   };
 
