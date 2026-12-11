@@ -68,6 +68,15 @@ export function createApiApp(): Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  // Preserve body if a serverless adapter (e.g. Vercel) already parsed and ended the stream
+  app.use('/api', (req: Request, _res: Response, next: NextFunction) => {
+    const tagged = req as Request & { _body?: boolean };
+    if (req.body !== undefined && req.readableEnded && !tagged._body) {
+      tagged._body = true;
+    }
+    next();
+  });
+
   const authJson = express.json({ limit: '64kb' });
   const mcpJson = express.json({ limit: '256kb' });
   // Supports compressed image data URLs uploaded from the existing Admin Product/Shop editor
